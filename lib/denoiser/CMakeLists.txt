@@ -36,7 +36,6 @@ target_include_directories(${component}
 target_link_libraries(${component}
     PRIVATE
         SceneRdl2::render_logging
-    PUBLIC
         OpenImageDenoise
 )
 
