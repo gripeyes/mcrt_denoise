@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "OIDNDenoiserImpl.h"
+#include <limits>
 
 #include <scene_rdl2/common/rec_time/RecTime.h>
 #include <scene_rdl2/render/logging/logging.h>
@@ -41,50 +42,51 @@ OIDNDenoiserImpl::OIDNDenoiserImpl(OIDNDeviceType deviceType,
         scene_rdl2::logging::Logger::info("Creating Open Image Denoise denoiser (unknown device)");
     }
 
-    const char* oidnErrorMessage;
-
-    mFilter = nullptr;
+    // Denoiser destroys this object on any initialization error. The destructor
+    // owns every successfully acquired handle, including during partial setup.
+    if (width <= 0 || height <= 0 || width > std::numeric_limits<int>::max() / 4 / height) {
+        *errorMsg = "Invalid image size for Open Image Denoise";
+        return;
+    }
+    const char* oidnErrorMessage = nullptr;
     mDevice = oidnNewDevice(deviceType);
     if (!mDevice) {
-        if (oidnGetDeviceError(mDevice, &oidnErrorMessage) != OIDN_ERROR_NONE) {
-            *errorMsg = oidnErrorMessage;
-        } else {
-            *errorMsg = "Unable to create OIDN Device";
-        }
+        oidnGetDeviceError(nullptr, &oidnErrorMessage);
+        *errorMsg = oidnErrorMessage ? oidnErrorMessage : "Unable to create OIDN Device";
         return;
     }
     oidnCommitDevice(mDevice);
-
+    if (oidnGetDeviceError(mDevice, &oidnErrorMessage) != OIDN_ERROR_NONE) {
+        *errorMsg = oidnErrorMessage ? oidnErrorMessage : "Unable to commit OIDN Device";
+        return;
+    }
     mFilter = oidnNewFilter(mDevice, "RT");
     if (!mFilter) {
         *errorMsg = "Unable to create OIDN Filter";
-        oidnReleaseDevice(mDevice);
         return;
-    } 
+    }
     oidnSetFilter1b(mFilter, "hdr", true);
 
-    size_t bufferSize = mWidth * mHeight * 3 * sizeof(float);
-
-    mInputBeauty3 = oidnNewBuffer(mDevice, bufferSize);
-    oidnSetFilterImage(mFilter, "color", mInputBeauty3, OIDN_FORMAT_FLOAT3, mWidth, mHeight, 0, 0, 0);
-
-    mOutput3 = oidnNewBuffer(mDevice, bufferSize);
-    oidnSetFilterImage(mFilter, "output", mOutput3, OIDN_FORMAT_FLOAT3, mWidth, mHeight, 0, 0, 0);
-    
-    if (mUseAlbedo) {
-        mInputAlbedo3 = oidnNewBuffer(mDevice, bufferSize);
-        oidnSetFilterImage(mFilter, "albedo", mInputAlbedo3, OIDN_FORMAT_FLOAT3, mWidth, mHeight, 0, 0, 0);
+    const size_t bufferSize = size_t(width) * height * 3 * sizeof(float);
+    const auto bind = [&](const char* name, OIDNBuffer& buffer) {
+        buffer = oidnNewBuffer(mDevice, bufferSize);
+        if (!buffer) {
+            *errorMsg = std::string("Unable to allocate OIDN buffer for ") + name;
+            return false;
+        }
+        oidnSetFilterImage(mFilter, name, buffer, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+        return true;
+    };
+    if (!bind("color", mInputBeauty3) || !bind("output", mOutput3) ||
+        (mUseAlbedo && !bind("albedo", mInputAlbedo3)) ||
+        (mUseNormals && !bind("normal", mInputNormals3))) {
+        return;
     }
 
-    if (mUseNormals) {
-        mInputNormals3 = oidnNewBuffer(mDevice, bufferSize);
-        oidnSetFilterImage(mFilter, "normal", mInputNormals3, OIDN_FORMAT_FLOAT3, mWidth, mHeight, 0, 0, 0);
-    }
-    
     oidnCommitFilter(mFilter);
 
     if (oidnGetDeviceError(mDevice, &oidnErrorMessage) != OIDN_ERROR_NONE) {
-        *errorMsg = oidnErrorMessage;
+        *errorMsg = oidnErrorMessage ? oidnErrorMessage : "OIDN filter error";
         return;
     }
 }
@@ -103,7 +105,7 @@ OIDNDenoiserImpl::~OIDNDenoiserImpl()
         break;
 #ifdef PLATFORM_APPLE
     case OIDN_DEVICE_TYPE_METAL:
-        scene_rdl2::logging::Logger::info("Creating Open Image Denoise denoiser (METAL device)");
+        scene_rdl2::logging::Logger::info("Freeing Open Image Denoise denoiser (METAL device)");
         break;
 #endif
     default:
@@ -159,7 +161,7 @@ OIDNDenoiserImpl::denoise(const float *inputBeauty,
 
     const char* oidnErrorMessage;
     if (oidnGetDeviceError(mDevice, &oidnErrorMessage) != OIDN_ERROR_NONE) {
-        *errorMsg = oidnErrorMessage;
+        *errorMsg = oidnErrorMessage ? oidnErrorMessage : "OIDN filter error";
         return;
     }
 
